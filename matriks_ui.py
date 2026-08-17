@@ -9,26 +9,27 @@ from faster_whisper import WhisperModel
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
 
+# --- DİNAMİK AYARLAR VE YOLLAR (Her bilgisayarda otomatik çalışır) ---
+HOME_DIR = os.path.expanduser("~") # Bilgisayarın ana kullanıcı dizinini otomatik bulur (Örn: /Users/kullaniciadi)
 
-# --- AYARLAR VE YOLLAR ---
-KAYITLAR_DIR = "/Users/gedizmorbel/Desktop/kayıtlar"
-KLIPLER_DIR = "/Users/gedizmorbel/Desktop/klipler"
-LINKLER_DOSYASI = "/Users/gedizmorbel/Desktop/linkler.txt"
-OZEL_ISIMLER_DOSYASI = "/Users/gedizmorbel/Desktop/ozel_isimler.json"
+KAYITLAR_DIR = os.path.join(HOME_DIR, "Desktop", "kayıtlar")
+KLIPLER_DIR = os.path.join(HOME_DIR, "Desktop", "klipler")
+LINKLER_DOSYASI = os.path.join(HOME_DIR, "Desktop", "linkler.txt")
+
+# Mac için Homebrew yolu standarttır, alternatif olarak doğrudan 'ffmpeg' komutu da denenebilir
 FFMPEG_PATH = '/opt/homebrew/bin/ffmpeg'
-
 # Kanal isimlerinden gerçek kaynak URL'lerine dönüşüm haritası
 KANAL_ISIM_URL_HARITASI = {
-    "Bloomberg HT": "https://ciner.daioncdn.net/bloomberght/bloomberght_720p.m3u8?ex=1649424566&st=4Y790MeXScF5LDOhVNykUQ&tv=1&sid=8nr77z3ae0ki&app=201b9556-b11c-4d92-b264-f21fd24e9aaf&ce=3",
-    "NTV": "https://www.ntv.com.tr/canli-yayin/ntv",
+    "Bloomberg HT": "https://www.youtube.com/watch?v=5ngQ40FQHv0",
+    "NTV": "https://www.youtube.com/watch?v=pqq5c6k70kk",
     "Ekotürk TV": "https://www.youtube.com/watch?v=Xf2YDDCX2rY",
-    "Habertürk TV": "https://ciner.daioncdn.net/haberturktv/haberturktv_1080p.m3u8?sid=8npk885m2vfj&app=c98ab0b0-50cc-495b-bb37-778e91f5ff5b&ce=3",
-    "CNN Türk": "https://live.duhnet.tv//S2/HLS_LIVE/cnnturknp/playlist.m3u8?&live=true&app=com.cnnturk&st=uzQ2_9qZNecrCoxPZmG1Ag&e=1786494405",
+    "Habertürk TV": "https://www.youtube.com/watch?v=RNVNlJSUFoE",
+    "CNN Türk": "https://www.youtube.com/watch?v=6N8_r2uwLEc",
     "TGRT Haber": "https://www.youtube.com/watch?v=WX29nlgdqho",
-    "TRT Haber": "https://tv-trthaber.medya.trt.com.tr/master_1440.m3u8",
+    "TRT Haber": "https://www.youtube.com/watch?v=myv0L5yK_rY",
     "Ulusal Kanal": "https://www.youtube.com/watch?v=Gcxkjxhbhk8",
-    "CNBC-e": "https://cnbc-e.daioncdn.net/cnbc-e/cnbc-e_1080p.m3u8?e=1786568909&st=2UCKo6-SLSgHqxgHRbUOgQ&sid=8nrp1ybsi0wo&app=3a3f6622-1025-4b00-af19-6df611ff07d3&ce=2",
-    "A Para": "https://trkvz-live.ercdn.net/aparahd/aparahd_720p.m3u8?st=1Gjfe7SqCQvT37Ftjkmrww&e=1786578197"
+    "CNBC-e": "https://www.youtube.com/watch?v=aZ3ycSbSYBA",
+    "A Para": "https://www.youtube.com/watch?v=Fas1VhgP8Uk"
 }
 
 klip_kilit = threading.Lock()
