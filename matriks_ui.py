@@ -504,16 +504,26 @@ class MatriksUygulamasi(ctk.CTk):
                 self.aktif_oturumlar[oturum_id] = {"isim": kanal_ismi, "url": stream_url}
 
                 hedef_host = stream_url.split('/')[2] if '//' in stream_url else stream_url
+                gercek_referer = f"https://{hedef_host}/"
                 
+                # Zırhlı Kanallar İçin Kimlik Kanıtlama (Eski kodunda bu yoktu!)
+                if kanal_ismi == "A Para":
+                    gercek_referer = "https://www.apara.com.tr/"
+                elif kanal_ismi == "CNN Türk":
+                    gercek_referer = "https://www.cnnturk.com/"
+
                 ffmpeg_cmd = [
                     FFMPEG_PATH, '-y',
-                    # 2. ÇÖZÜM: 15 Saniye veri gelmezse sessizce bekleme, zorla kopart ve hataya düş!
                     '-rw_timeout', '15000000', 
-                    '-live_start_index', '-1', 
-                    '-headers', f'Referer: https://{hedef_host}/\r\nUser-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n',
+                    
+                    # KİLİT NOKTA: -1 değil -3! Böylece eksik parça hatası verip geçmişi indirmez.
+                    '-live_start_index', '-3', 
+                    
+                    # DİKKAT: Mac değil, Windows User-Agent kullanıyoruz!
+                    '-headers', f'Referer: {gercek_referer}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n',
                     '-i', stream_url,
                     '-c', 'copy', 
-                    '-f', 'segment', '-segment_time', '300', '-reset_timestamps', '1',
+                    '-f', 'segment', '-segment_time', '60', '-reset_timestamps', '1',
                     f'{KAYITLAR_DIR}/{oturum_id}_parca_%03d.ts'
                 ]
                 
