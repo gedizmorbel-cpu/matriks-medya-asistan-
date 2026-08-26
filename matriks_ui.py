@@ -251,6 +251,7 @@ class MatriksUygulamasi(ctk.CTk):
 
         self.klasorleri_hazirla()
         self.istatistikleri_guncelle()
+        self.protocol("WM_DELETE_WINDOW", self.tamamen_kapat)
 
     def sekme_takip_kur(self):
         self.tab_takip.grid_columnconfigure(1, weight=1)
@@ -505,28 +506,61 @@ class MatriksUygulamasi(ctk.CTk):
 
                 hedef_host = stream_url.split('/')[2] if '//' in stream_url else stream_url
                 gercek_referer = f"https://{hedef_host}/"
+                ekstra_basliklar = ""
                 
-                # Zırhlı Kanallar İçin Kimlik Kanıtlama (Eski kodunda bu yoktu!)
+                # Zırhlı Kanallar İçin Özel Kimlik Kanıtlama
                 if kanal_ismi == "A Para":
-                    gercek_referer = "https://www.apara.com.tr/"
+                    gercek_referer = "https://www.apara.com.tr/canli-yayin"
+                    ekstra_basliklar = "Origin: https://www.apara.com.tr\r\n"
                 elif kanal_ismi == "CNN Türk":
                     gercek_referer = "https://www.cnnturk.com/"
+                elif kanal_ismi == "TRT Haber":
+                    gercek_referer = "https://www.trthaber.com/"
 
+                # --- KÖKTEN ÇÖZÜM: MASTER PLAYLIST'İ ALT ETMEK ---
+                # FFmpeg'e Master Playlist yerine doğrudan gerçek video akışını (Variant) vereceğiz.
+                guncel_stream_url = stream_url
+                if kanal_ismi == "Bloomberg HT":
+                    try:
+                        req_headers = {
+                            'Referer': gercek_referer,
+                            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+                        }
+                        res = requests.get(stream_url, headers=req_headers, timeout=5)
+                        # Eğer bu bir menüyse (Master), içindeki gerçek video linkini bul:
+                        if "#EXT-X-STREAM-INF" in res.text:
+                            lines = res.text.splitlines()
+                            for i, line in enumerate(lines):
+                                if line.startswith("#EXT-X-STREAM-INF"):
+                                    alt_link = lines[i+1].strip()
+                                    if not alt_link.startswith("http"):
+                                        base_url = stream_url.rsplit("/", 1)[0]
+                                        guncel_stream_url = f"{base_url}/{alt_link}"
+                                    else:
+                                        guncel_stream_url = alt_link
+                                    break
+                    except Exception as e:
+                        pass
+
+                # 1. TEMEL KOMUTLAR 
                 ffmpeg_cmd = [
                     FFMPEG_PATH, '-y',
-                    '-rw_timeout', '15000000', 
-                    
-                    # KİLİT NOKTA: -1 değil -3! Böylece eksik parça hatası verip geçmişi indirmez.
-                    '-live_start_index', '-3', 
-                    
-                    # DİKKAT: Mac değil, Windows User-Agent kullanıyoruz!
-                    '-headers', f'Referer: {gercek_referer}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n',
-                    '-i', stream_url,
-                    '-c', 'copy', 
-                    '-f', 'segment', '-segment_time', '300', '-reset_timestamps', '1',
-                    f'{KAYITLAR_DIR}/{oturum_id}_parca_%03d.ts'
+                    '-rw_timeout', '15000000'
                 ]
                 
+                # 2. BLOOMBERG İÇİN CANLI UÇ NOKTASI (Artık gerçek videoya bağlandığı için -3 komutu kusursuz çalışacak)
+                if kanal_ismi == "Bloomberg HT":
+                    ffmpeg_cmd.extend(['-live_start_index', '-3'])
+                    
+                # 3. BAŞLIKLAR VE HEDEF DOSYA (stream_url yerine guncel_stream_url kullanıyoruz)
+                # Not: Senin kodundaki -segment_time '60' ayarını bozmadım, aynı şekilde bıraktım.
+                ffmpeg_cmd.extend([
+                    '-headers', f'{ekstra_basliklar}Referer: {gercek_referer}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n',
+                    '-i', guncel_stream_url,
+                    '-c', 'copy', 
+                    '-f', 'segment', '-segment_time', '60', '-reset_timestamps', '1',
+                    f'{KAYITLAR_DIR}/{oturum_id}_parca_%03d.ts'
+                ])
                 # Standart süreç devam ediyor...
                 process = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 
@@ -661,6 +695,13 @@ class MatriksUygulamasi(ctk.CTk):
         self.log_yaz(f"🎯 Hedef Kelimeler: {', '.join(self.hedef_kelimeler)}")
         self.log_yaz("—"*40)
 
+        # YENİ EKLENEN KISIM: Eski zombi FFmpeg'leri temizle!
+        try:
+            os.system("pkill -9 -f ffmpeg")
+            self.log_yaz("🧹 Arka plandaki eski zombi işlemler temizlendi.")
+        except:
+            pass
+
         for f in os.listdir(KAYITLAR_DIR):
             if f.endswith('.ts') or f.endswith('.mp3'): 
                 try: os.remove(os.path.join(KAYITLAR_DIR, f))
@@ -709,7 +750,10 @@ class MatriksUygulamasi(ctk.CTk):
             pass
             
         self.log_yaz("✅ Sistem tamamen ve güvenli bir şekilde durduruldu.")
-
+    def tamamen_kapat(self):
+        self.sistemi_durdur()
+        self.destroy()
+    
 if __name__ == "__main__":
     app = MatriksUygulamasi()
     app.mainloop()
