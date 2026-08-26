@@ -523,7 +523,7 @@ class MatriksUygulamasi(ctk.CTk):
                     '-headers', f'Referer: {gercek_referer}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n',
                     '-i', stream_url,
                     '-c', 'copy', 
-                    '-f', 'segment', '-segment_time', '60', '-reset_timestamps', '1',
+                    '-f', 'segment', '-segment_time', '300', '-reset_timestamps', '1',
                     f'{KAYITLAR_DIR}/{oturum_id}_parca_%03d.ts'
                 ]
                 
