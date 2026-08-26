@@ -517,29 +517,31 @@ class MatriksUygulamasi(ctk.CTk):
                 elif kanal_ismi == "TRT Haber":
                     gercek_referer = "https://www.trthaber.com/"
 
-                # --- KÖKTEN ÇÖZÜM: MASTER PLAYLIST'İ ALT ETMEK ---
-                # FFmpeg'e Master Playlist yerine doğrudan gerçek video akışını (Variant) vereceğiz.
+                # --- KÖKTEN ÇÖZÜM: MASTER PLAYLIST & DVR BYPASS ---
                 guncel_stream_url = stream_url
                 if kanal_ismi == "Bloomberg HT":
+                    # 1. Kalkan: URL'nin sonundaki "Geçmişi Kaydet" (DVR) tuzağını kesip atıyoruz!
+                    guncel_stream_url = re.sub(r'[\?\&]DVR(=[^&]*)?', '', stream_url, flags=re.IGNORECASE)
+                    
+                    # 2. Kalkan: Master Playlist (Menü) atlatma
                     try:
                         req_headers = {
                             'Referer': gercek_referer,
                             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
                         }
-                        res = requests.get(stream_url, headers=req_headers, timeout=5)
-                        # Eğer bu bir menüyse (Master), içindeki gerçek video linkini bul:
+                        res = requests.get(guncel_stream_url, headers=req_headers, timeout=5)
                         if "#EXT-X-STREAM-INF" in res.text:
                             lines = res.text.splitlines()
                             for i, line in enumerate(lines):
                                 if line.startswith("#EXT-X-STREAM-INF"):
                                     alt_link = lines[i+1].strip()
                                     if not alt_link.startswith("http"):
-                                        base_url = stream_url.rsplit("/", 1)[0]
+                                        base_url = guncel_stream_url.rsplit("/", 1)[0]
                                         guncel_stream_url = f"{base_url}/{alt_link}"
                                     else:
                                         guncel_stream_url = alt_link
                                     break
-                    except Exception as e:
+                    except Exception:
                         pass
 
                 # 1. TEMEL KOMUTLAR 
@@ -548,17 +550,21 @@ class MatriksUygulamasi(ctk.CTk):
                     '-rw_timeout', '15000000'
                 ]
                 
-                # 2. BLOOMBERG İÇİN CANLI UÇ NOKTASI (Artık gerçek videoya bağlandığı için -3 komutu kusursuz çalışacak)
+                # 3. KALKAN: BLOOMBERG HT İÇİN "NÜKLEER" KİLİT
                 if kanal_ismi == "Bloomberg HT":
-                    ffmpeg_cmd.extend(['-live_start_index', '-3'])
+                    ffmpeg_cmd.extend([
+                        '-f', 'hls',                 
+                        '-live_start_index', '-3',   
+                        '-seekable', '0'             
+                    ])
                     
-                # 3. BAŞLIKLAR VE HEDEF DOSYA (stream_url yerine guncel_stream_url kullanıyoruz)
-                # Not: Senin kodundaki -segment_time '60' ayarını bozmadım, aynı şekilde bıraktım.
+                # BAŞLIKLAR VE HEDEF DOSYA
+                # Not: orginv3'te -segment_time 300 (5 dakika) kullanıyorduk, onu korudum.
                 ffmpeg_cmd.extend([
                     '-headers', f'{ekstra_basliklar}Referer: {gercek_referer}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n',
                     '-i', guncel_stream_url,
                     '-c', 'copy', 
-                    '-f', 'segment', '-segment_time', '60', '-reset_timestamps', '1',
+                    '-f', 'segment', '-segment_time', '300', '-reset_timestamps', '1',
                     f'{KAYITLAR_DIR}/{oturum_id}_parca_%03d.ts'
                 ])
                 # Standart süreç devam ediyor...
