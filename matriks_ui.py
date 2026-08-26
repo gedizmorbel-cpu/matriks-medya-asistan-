@@ -3,39 +3,211 @@ import time
 import threading
 import subprocess
 from datetime import datetime
+import requests
+import re
 import customtkinter as ctk
-import yt_dlp
 from faster_whisper import WhisperModel
-from selenium import webdriver
-from selenium.webdriver.chrome.options import Options
 
-# --- DİNAMİK AYARLAR VE YOLLAR (Her bilgisayarda otomatik çalışır) ---
-HOME_DIR = os.path.expanduser("~") # Bilgisayarın ana kullanıcı dizinini otomatik bulur (Örn: /Users/kullaniciadi)
+# --- YENİ EKLENEN OTOMASYON KÜTÜPHANELERİ ---
+import asyncio
+import nest_asyncio
+from playwright.async_api import async_playwright
+
+nest_asyncio.apply() # Asenkron döngü çakışmalarını önler
+
+# --- DİNAMİK AYARLAR VE YOLLAR ---
+HOME_DIR = os.path.expanduser("~")
 
 KAYITLAR_DIR = os.path.join(HOME_DIR, "Desktop", "kayıtlar")
 KLIPLER_DIR = os.path.join(HOME_DIR, "Desktop", "klipler")
 LINKLER_DOSYASI = os.path.join(HOME_DIR, "Desktop", "linkler.txt")
 
-# Mac için Homebrew yolu standarttır, alternatif olarak doğrudan 'ffmpeg' komutu da denenebilir
+# Mac için standart FFmpeg yolu
 FFMPEG_PATH = '/opt/homebrew/bin/ffmpeg'
-# Kanal isimlerinden gerçek kaynak URL'lerine dönüşüm haritası
-KANAL_ISIM_URL_HARITASI = {
-    "Bloomberg HT": "https://www.youtube.com/watch?v=5ngQ40FQHv0",
-    "NTV": "https://www.youtube.com/watch?v=pqq5c6k70kk",
-    "Ekotürk TV": "https://www.youtube.com/watch?v=Xf2YDDCX2rY",
-    "Habertürk TV": "https://www.youtube.com/watch?v=RNVNlJSUFoE",
-    "CNN Türk": "https://www.youtube.com/watch?v=6N8_r2uwLEc",
-    "TGRT Haber": "https://www.youtube.com/watch?v=WX29nlgdqho",
-    "TRT Haber": "https://www.youtube.com/watch?v=myv0L5yK_rY",
-    "Ulusal Kanal": "https://www.youtube.com/watch?v=Gcxkjxhbhk8",
-    "CNBC-e": "https://www.youtube.com/watch?v=aZ3ycSbSYBA",
-    "A Para": "https://www.youtube.com/watch?v=Fas1VhgP8Uk"
+
+# --- HİBRİT LİNK AVCISI SİSTEMİ ---
+OTOMATIK_KANALLAR = {
+    "Habertürk TV": "https://www.haberturk.com/canliyayin",
+    "TRT Haber": "https://www.trthaber.com/canli-yayin-izle.html"
 }
 
-klip_kilit = threading.Lock()
-selenium_kilidi = threading.Lock()
+STATIK_KANALLAR = {
+    "CNBC-e": "https://hnpsechtsc.turknet.ercdn.net/xpnvudnlsv/cnbc-e/cnbc-e.m3u8",
+    "NTV": "https://dogus.daioncdn.net/ntv/ntv.m3u8?app=ntv_web",
+    "Ekotürk TV": "https://cdn.ekoturk.net/hls/master.m3u8",
+    "TGRT Haber": "https://canli.tgrthaber.com/tgrt.m3u8"
+}
 
-# --- QODI / SAAS GRADE LIGHT THEME ---
+async def zorlu_kanallari_avla():
+    """CNN Türk ve A Para'nın şifreli JavaScript duvarlarını Playwright ile kırar."""
+    sonuclar = {}
+    print("\n🕵️ Zırhlı Kanallar (CNN & A Para) için Ninja Tarayıcı başlatılıyor...")
+    
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True, 
+            args=['--autoplay-policy=no-user-gesture-required', '--mute-audio']
+        )
+        
+        # Gerçek bir Windows bilgisayar kimliğine bürünüyoruz
+        context = await browser.new_context(
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            viewport={'width': 1280, 'height': 800}
+        )
+        
+        # --- 1. CNN TÜRK OPERASYONU ---
+        page_cnn = await context.new_page()
+        yakalanan_cnn = None
+        
+        async def cnn_yakala(req):
+            nonlocal yakalanan_cnn
+            if yakalanan_cnn: return
+            if ".m3u8" in req.url and "duhnet" in req.url:
+                yakalanan_cnn = req.url
+                
+        page_cnn.on("request", cnn_yakala)
+        try:
+            print("🌐 CNN Türk adresine giriliyor...")
+            await page_cnn.goto("https://www.cnnturk.com/canli-yayin", wait_until="domcontentloaded")
+            for _ in range(8):
+                await page_cnn.wait_for_timeout(1000)
+                if yakalanan_cnn:
+                    sonuclar["CNN Türk"] = yakalanan_cnn
+                    print("✅ CNN Türk şifresi havada kapıldı!")
+                    break
+        except Exception as e:
+            print(f"❌ CNN Türk Hatası: {e}")
+        finally:
+            await page_cnn.close()
+
+        # --- 2. A PARA OPERASYONU ---
+        page_apara = await context.new_page()
+        yakalanan_apara = None
+        
+        async def apara_istek_yakala(req):
+            nonlocal yakalanan_apara
+            if yakalanan_apara: return
+            url = req.url.lower()
+            
+            # KİLİT NOKTA: "secure" veya "token" geçen API linklerini KESİNLİKLE yoksay!
+            if ".m3u8" in url and "ad" not in url and "secure" not in url and "token" not in url:
+                if "ercdn" in url or "trkvz" in url:
+                    yakalanan_apara = req.url
+
+        async def apara_cevap_yakala(res):
+            nonlocal yakalanan_apara
+            if yakalanan_apara: return
+            try:
+                if "secure" in res.url.lower() or "token" in res.url.lower():
+                    text = await res.text()
+                    if ".m3u8" in text:
+                        eslesmeler = re.findall(r'(https?://[^\s"\'<>]+?\.m3u8[^\s"\'<>]*)', text)
+                        for link in eslesmeler:
+                            if "ad" not in link.lower() and ("ercdn" in link or "trkvz" in link):
+                                yakalanan_apara = link.replace('\\/', '/')
+                                break
+            except: pass
+
+        page_apara.on("request", apara_istek_yakala)
+        page_apara.on("response", apara_cevap_yakala)
+        
+        try:
+            print("🌐 A Para adresine giriliyor...")
+            await page_apara.goto("https://www.apara.com.tr/canli-yayin", wait_until="domcontentloaded", timeout=20000)
+            await page_apara.wait_for_timeout(3000)
+            
+            print("📜 A Para: Sayfa kaydırılıp player uyanmaya zorlanıyor...")
+            await page_apara.evaluate("window.scrollTo(0, document.body.scrollHeight/2);")
+            await page_apara.wait_for_timeout(1000)
+            
+            print("🖱️ A Para: Tüm başlatıcı butonlar tetikleniyor...")
+            await page_apara.evaluate('''
+                document.querySelectorAll('button, .vjs-big-play-button, [class*="play"]').forEach(b => { try { b.click(); } catch(e) {} });
+                document.querySelectorAll('video').forEach(v => { try { v.play(); } catch(e) {} });
+            ''')
+            
+            for _ in range(12):
+                await page_apara.wait_for_timeout(1000)
+                if yakalanan_apara:
+                    # HATA BURADAYDI! replace("480p", "720p") satırı silindi. Orijinal token'lı link kullanılıyor.
+                    sonuclar["A Para"] = yakalanan_apara
+                    print("✅ A Para şifresi güvenli dosyadan söküldü!")
+                    break
+        except Exception as e:
+            print(f"❌ A Para Hatası: {e}")
+        finally:
+            await page_apara.close()
+
+        # --- 3. BLOOMBERG HT OPERASYONU ---
+        page_bht = await context.new_page()
+        yakalanan_bht = None
+        
+        async def bht_yakala(req):
+            nonlocal yakalanan_bht
+            if yakalanan_bht: return
+            url = req.url.lower()
+            if ".m3u8" in url and "ad" not in url:
+                yakalanan_bht = req.url
+                
+        page_bht.on("request", bht_yakala)
+        try:
+            print("🌐 Bloomberg HT adresine giriliyor...")
+            await page_bht.goto("https://www.bloomberght.com/tv", wait_until="domcontentloaded")
+            for _ in range(8):
+                await page_bht.wait_for_timeout(1000)
+                if yakalanan_bht:
+                    sonuclar["Bloomberg HT"] = yakalanan_bht
+                    print("✅ Bloomberg HT şifresi havada kapıldı!")
+                    break
+        except Exception as e:
+            print(f"❌ Bloomberg HT Hatası: {e}")
+        finally:
+            await page_bht.close()
+
+        await browser.close()
+    return sonuclar
+
+def baslangic_linklerini_hazirla():
+    """Program açılışında otomatik çekilebilen linkleri avlar, statiklerle birleştirir."""
+    print("🚀 Matriks Media Assistant başlatılıyor... Canlı linkler avlanıyor, lütfen bekleyin...")
+    harita = {}
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+    }
+    
+    # 1. Standart Otomatik Kanalları Çek (Habertürk vb.)
+    for kanal, sayfa_url in OTOMATIK_KANALLAR.items():
+        try:
+            response = requests.get(sayfa_url, headers=headers, timeout=8)
+            bulunanlar = re.findall(r'(https?://[^\s"\'<>]+?\.m3u8[^\s"\'<>]*)', response.text)
+            if bulunanlar:
+                harita[kanal] = list(set(bulunanlar))[0]
+                print(f"✅ {kanal} güncel linki çekildi.")
+            else:
+                print(f"⚠️ {kanal} linki bulunamadı.")
+        except Exception as e:
+            print(f"❌ {kanal} avlama hatası: {e}")
+
+    # 2. Zırhlı Kanalları Playwright ile Otomatik Avla
+    try:
+        zorlu_kanallar = asyncio.run(zorlu_kanallari_avla())
+        harita.update(zorlu_kanallar)
+    except Exception as e:
+        print(f"⚠️ Zırhlı kanal avında hata: {e}")
+
+    # 3. Statik Kanalları Ekle
+    for kanal, url in STATIK_KANALLAR.items():
+        harita[kanal] = url
+        
+    print("🎯 Tüm linkler hazır! Arayüz yükleniyor...\n")
+    return harita
+
+# GÜNCEL KANAL LİSTESİ (Dinamik olarak doldurulur)
+KANAL_ISIM_URL_HARITASI = baslangic_linklerini_hazirla()
+
+klip_kilit = threading.Lock()
+
+# --- ARAYÜZ TEMASI ---
 ctk.set_appearance_mode("Light")
 ctk.set_default_color_theme("blue")
 
@@ -43,7 +215,7 @@ class MatriksUygulamasi(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.title("Matriks Medya Takip Asistanı | NotebookLM Style")
+        self.title("Matriks Medya Takip Asistanı | Direct Stream Edition")
         self.geometry("1250x830")
         self.minsize(1100, 750)
         self.configure(fg_color="#f8fafc")
@@ -53,10 +225,8 @@ class MatriksUygulamasi(ctk.CTk):
         self.model = None
         self.baslangic_zamani = None
         self.aktif_oturumlar = {}
-        self.hedef_kelimeler = [] # Dinamik kelimeler için liste
-        self.klip_suresi_var = ctk.StringVar(value="30 Saniye")
-
-        # --- ÜST İSTATİSTİK BANNER (METRICS) ---
+        self.hedef_kelimeler = []
+        
         self.stats_frame = ctk.CTkFrame(self, fg_color="#ffffff", corner_radius=14, border_width=1, border_color="#e2e8f0", height=65)
         self.stats_frame.pack(fill="x", padx=24, pady=(20, 0))
         self.stats_frame.pack_propagate(False)
@@ -70,7 +240,6 @@ class MatriksUygulamasi(ctk.CTk):
         self.lbl_stat_sure = ctk.CTkLabel(self.stats_frame, text="Sistem Uptime: 00:00:00", font=("Inter", 13, "bold"), text_color="#3b82f6")
         self.lbl_stat_sure.pack(side="left", padx=30)
 
-        # --- ANA SEKMELER (TAB VIEW) ---
         self.tabview = ctk.CTkTabview(self, width=1200, height=700, corner_radius=12, fg_color="#ffffff", border_width=1, border_color="#e2e8f0")
         self.tabview.pack(fill="both", expand=True, padx=24, pady=16)
 
@@ -87,7 +256,6 @@ class MatriksUygulamasi(ctk.CTk):
         self.tab_takip.grid_columnconfigure(1, weight=1)
         self.tab_takip.grid_rowconfigure(0, weight=1)
 
-        # --- SOL PANEL ANA FRAME ---
         self.sol_frame = ctk.CTkFrame(self.tab_takip, corner_radius=12, fg_color="#f8fafc", border_width=1, border_color="#e2e8f0")
         self.sol_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 12), pady=0)
 
@@ -97,14 +265,13 @@ class MatriksUygulamasi(ctk.CTk):
         self.lbl_alt_baslik = ctk.CTkLabel(self.sol_frame, text="Dinlenecek kanalları işaretleyin", font=("Inter", 12), text_color="#64748b")
         self.lbl_alt_baslik.pack(pady=(0, 12))
 
-        # --- ALT KONTROL PANELİ (En alta sabitlenir, ezilmez) ---
         self.alt_kontrol_frame = ctk.CTkFrame(self.sol_frame, fg_color="transparent")
         self.alt_kontrol_frame.pack(side="bottom", fill="x", pady=(0, 10))
 
         self.yeni_url_frame = ctk.CTkFrame(self.alt_kontrol_frame, fg_color="transparent")
         self.yeni_url_frame.pack(padx=20, pady=(5, 10), fill="x")
         
-        self.entry_yeni_url = ctk.CTkEntry(self.yeni_url_frame, placeholder_text="Özel yayın linki ekle...", font=("Inter", 12), height=35, corner_radius=8, border_color="#cbd5e1")
+        self.entry_yeni_url = ctk.CTkEntry(self.yeni_url_frame, placeholder_text="M3U8 yayın linki ekle...", font=("Inter", 12), height=35, corner_radius=8, border_color="#cbd5e1")
         self.entry_yeni_url.pack(side="left", fill="x", expand=True, padx=(0, 10))
         
         self.btn_url_ekle = ctk.CTkButton(self.yeni_url_frame, text="+", font=("Inter", 18, "bold"), width=35, height=35, corner_radius=8, fg_color="#64748b", hover_color="#475569", command=self.yeni_url_ekle)
@@ -117,13 +284,12 @@ class MatriksUygulamasi(ctk.CTk):
         self.entry_kelimeler.pack(padx=20, pady=(5, 10), fill="x")
         self.entry_kelimeler.insert(0, "matriks, matrix, matrıks")
 
-        # YENİ: Custom Klip Süresi Kutusu
         self.lbl_sure = ctk.CTkLabel(self.alt_kontrol_frame, text="Klip Süresi (Saniye)", font=("Inter", 13, "bold"), text_color="#0f172a")
         self.lbl_sure.pack(padx=20, pady=(5, 0), anchor="w")
 
         self.entry_sure = ctk.CTkEntry(self.alt_kontrol_frame, placeholder_text="Örn: 45", font=("Inter", 12), height=35, corner_radius=8, border_color="#cbd5e1")
         self.entry_sure.pack(padx=20, pady=(5, 15), fill="x")
-        self.entry_sure.insert(0, "30") # Varsayılan olarak 30 saniye yazar
+        self.entry_sure.insert(0, "30")
 
         self.btn_baslat = ctk.CTkButton(self.alt_kontrol_frame, text="Sistemi Başlat", font=("Inter", 13, "bold"), fg_color="#3b82f6", hover_color="#2563eb", text_color="#ffffff", height=46, corner_radius=12, command=self.sistemi_baslat)
         self.btn_baslat.pack(padx=20, pady=(0, 10), fill="x")
@@ -131,13 +297,11 @@ class MatriksUygulamasi(ctk.CTk):
         self.btn_durdur = ctk.CTkButton(self.alt_kontrol_frame, text="Sistemi Durdur", font=("Inter", 13, "bold"), fg_color="#ef4444", hover_color="#dc2626", text_color="#ffffff", height=46, corner_radius=12, state="disabled", command=self.sistemi_durdur)
         self.btn_durdur.pack(padx=20, pady=(0, 10), fill="x")
 
-        # --- KANALLAR LİSTESİ (En son eklenir ki aradaki boşluğu kaplasın) ---
         self.kanallar_frame = ctk.CTkScrollableFrame(self.sol_frame, corner_radius=12, fg_color="#ffffff", border_width=1, border_color="#cbd5e1")
         self.kanallar_frame.pack(padx=20, pady=5, fill="both", expand=True)
 
         self.linkleri_arayuze_yukle()
 
-        # --- SAĞ PANEL (Log Ekranı vs - Değişmedi) ---
         self.sag_frame = ctk.CTkFrame(self.tab_takip, corner_radius=12, fg_color="#f8fafc", border_width=1, border_color="#e2e8f0")
         self.sag_frame.grid(row=0, column=1, sticky="nsew", padx=(12, 0), pady=0)
 
@@ -232,7 +396,7 @@ class MatriksUygulamasi(ctk.CTk):
     def loglari_disa_aktar(self):
         try:
             log_metni = self.konsol_ekrani.get("1.0", "end")
-            dosya_yolu = f"/Users/gedizmorbel/Desktop/matriks_rapor_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
+            dosya_yolu = f"{HOME_DIR}/Desktop/matriks_rapor_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
             with open(dosya_yolu, 'w', encoding='utf-8') as f:
                 f.write(log_metni)
             self.log_yaz(f"📄 Rapor masaüstüne kaydedildi.")
@@ -255,17 +419,18 @@ class MatriksUygulamasi(ctk.CTk):
             widget.destroy()
         
         self.checkbox_vars = {}
-        kayitli_linkler = self.linkleri_oku()
+        kayitli_ogeler = self.linkleri_oku()
 
         for isim, url in KANAL_ISIM_URL_HARITASI.items():
-            is_active = (url in kayitli_linkler)
+            is_active = (isim in kayitli_ogeler)
             self.checkbox_ekle(isim, is_active)
             
-        for url in kayitli_linkler:
-            if url not in KANAL_ISIM_URL_HARITASI.values():
-                self.checkbox_ekle(url, True)
-
-   
+        for oge in kayitli_ogeler:
+            if oge.startswith("http") and oge not in KANAL_ISIM_URL_HARITASI.values():
+                isim = f"Özel Kanal ({oge[-8:]})"
+                KANAL_ISIM_URL_HARITASI[isim] = oge
+                if isim not in self.checkbox_vars:
+                    self.checkbox_ekle(isim, True)
 
     def yeni_url_ekle(self):
         yeni_url = self.entry_yeni_url.get().strip()
@@ -273,69 +438,37 @@ class MatriksUygulamasi(ctk.CTk):
             return
             
         self.entry_yeni_url.delete(0, "end")
-        self.entry_yeni_url.configure(placeholder_text="Başlık çekiliyor, bekleyin...")
-        self.update_idletasks()
-
-        def baslik_getir():
-            isim = yeni_url
-            try:
-                # YouTube veya VOD linkiyse başlığı çek
-                if "youtube.com" in yeni_url or "youtu.be" in yeni_url:
-                    ydl_opts = {'quiet': True, 'no_warnings': True}
-                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        info = ydl.extract_info(yeni_url, download=False)
-                        isim = info.get('title', 'Özel VOD Video')
-            except Exception:
-                pass
-            
-            # Başlık alındıktan sonra arayüzü güncellemek için ana thread'e dön
-            self.after(0, lambda: self.arayuze_url_basligi_ekle(isim, yeni_url))
-
-        # Arayüzün donmaması için işlemi arka planda başlat
-        threading.Thread(target=baslik_getir, daemon=True).start()
-
-    def arayuze_url_basligi_ekle(self, isim, url):
-        self.entry_yeni_url.configure(placeholder_text="Özel yayın linki ekle...")
-        
-        # Eğer video başlığı çok uzunsa, arayüzü bozmaması için estetik olarak kırp
-        if len(isim) > 55:
-            isim = isim[:52] + "..."
-            
-        # Sadece çalışma zamanında (RAM'de) hafızaya al, dosyaya yazma
-        KANAL_ISIM_URL_HARITASI[isim] = url
-        
+        isim = f"Özel Kanal ({yeni_url[-8:]})"
+        KANAL_ISIM_URL_HARITASI[isim] = yeni_url
         if isim not in self.checkbox_vars:
             self.checkbox_ekle(isim, True)
 
     def linkleri_dosyaya_kaydet(self):
-        # Sadece bu kalıcı kanalların tik durumunu hatırla
-        varsayilanlar = ["Bloomberg HT", "NTV", "Ekotürk TV", "Habertürk TV", "CNN Türk", "TGRT Haber", "TRT Haber", "Ulusal Kanal", "CNBC-e", "A Para"]
-        secili_linkler = []
-        
+        secili_ogeler = []
         for metin, var in getattr(self, 'checkbox_vars', {}).items():
-            # Eğer kutu işaretliyse VE kanal varsayılan listesindeyse kaydet
-            if var.get() and metin in varsayilanlar:
-                url = KANAL_ISIM_URL_HARITASI.get(metin, metin)
-                secili_linkler.append(url)
+            if var.get():
+                if "Özel Kanal" in metin:
+                    secili_ogeler.append(KANAL_ISIM_URL_HARITASI.get(metin, metin))
+                else:
+                    secili_ogeler.append(metin)
                 
         with open(LINKLER_DOSYASI, 'w', encoding='utf-8') as f:
-            f.write("# Takip edilecek kanallar\n" + "\n".join(secili_linkler))
+            f.write("# Takip edilecek kanallar\n" + "\n".join(secili_ogeler))
 
     def linkleri_oku(self):
         if not os.path.exists(LINKLER_DOSYASI):
             return []
         with open(LINKLER_DOSYASI, 'r', encoding='utf-8') as f:
             satirlar = f.readlines()
-        gercek_linkler = []
+        gercek_ogeler = []
         for satir in satirlar:
             satir = satir.strip()
             if satir and not satir.startswith('#'):
-                url = KANAL_ISIM_URL_HARITASI.get(satir, satir)
-                gercek_linkler.append(url)
-        return gercek_linkler
+                gercek_ogeler.append(satir)
+        return gercek_ogeler
 
     def log_yaz(self, mesaj):
-        gizlenecekler = ["Kayıt akışı işleniyor", "Akış tazeleniyor", "Kaynak taranıyor", "oturum başarıyla tamamlandı"]
+        gizlenecekler = ["Kayıt akışı işleniyor", "Akış tazeleniyor"]
         if any(g in mesaj for g in gizlenecekler) or len(mesaj) > 150:
             return
         try:
@@ -349,114 +482,42 @@ class MatriksUygulamasi(ctk.CTk):
             if not os.path.exists(yol):
                 os.makedirs(yol)
 
-    def m3u8_linkini_bul(self, yayin_sayfasi_url):
-        if "youtube.com" in yayin_sayfasi_url or "youtu.be" in yayin_sayfasi_url:
-            try:
-                # İşte eklemeyi unuttuğumuz o sihirli satır
-                ydl_opts = {
-                    'quiet': True, 
-                    'no_warnings': True, 
-                    'noprogress': True, 
-                    'logger': None,
-                    'format': 'bestaudio/best'
-                }
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    info = ydl.extract_info(yayin_sayfasi_url, download=False)
-                    return info.get('url', yayin_sayfasi_url)
-            except Exception:
-                return yayin_sayfasi_url
-
-        if ".m3u8" in yayin_sayfasi_url:
-            return yayin_sayfasi_url
-            
-        # ... (fonksiyonun Selenium kısmı aynı kalıyor)
-
-        if ".m3u8" in yayin_sayfasi_url:
-            return yayin_sayfasi_url
-            
-        with selenium_kilidi:
-            chrome_options = Options()
-            chrome_options.add_argument("--headless=new")
-            chrome_options.add_argument("--mute-audio")
-            chrome_options.add_argument("--disable-gpu")
-            chrome_options.add_argument("--no-sandbox")
-            
-            driver = webdriver.Chrome(options=chrome_options)
-            try:
-                driver.get(yayin_sayfasi_url)
-                m3u8_url = None
-                baslangic_zamani = time.time()
-                while time.time() - baslangic_zamani < 20:
-                    if not self.calisiyor_mu: break
-                    performance_logs = driver.execute_script("return window.performance.getEntries();")
-                    for entry in performance_logs:
-                        url = entry.get('name', '')
-                        if '.m3u8' in url:
-                            m3u8_url = url
-                            break
-                    if m3u8_url:
-                        break
-                    time.sleep(2)
-                driver.quit()
-                if m3u8_url:
-                    return m3u8_url
-                else:
-                    return yayin_sayfasi_url
-            except Exception:
-                driver.quit()
-                return yayin_sayfasi_url
-
     def url_den_kanal_ismine(self, url):
         url_temiz = url.strip()
-        
         for isim, kaynak_url in KANAL_ISIM_URL_HARITASI.items():
             if kaynak_url in url_temiz or url_temiz in kaynak_url:
                 return isim
-                
-        url_kucuk = url_temiz.lower()
-        if "bloomberg" in url_kucuk: return "Bloomberg HT"
-        if "ntv" in url_kucuk: return "NTV"
-        if "ekoturk" in url_kucuk: return "Ekotürk TV"
-        if "haberturk" in url_kucuk or "daioncdn" in url_kucuk: return "Habertürk TV"
-        if "cnnturk" in url_kucuk or "duhnet" in url_kucuk: return "CNN Türk"
-        if "tgrt" in url_kucuk or "wx29nlgdqho" in url_kucuk: return "TGRT Haber"
-        if "tv100" in url_kucuk or "4wsvlrk83-c" in url_kucuk: return "TV100"
-        if "trthaber" in url_kucuk or "medya.trt" in url_kucuk: return "TRT Haber"
-        if "ulusal" in url_kucuk or "gcxkjxhbhk8" in url_kucuk: return "Ulusal Kanal"
-        if "ahaber" in url_kucuk: return "A Haber"
-        
-        return "Özel Kanal"
+        return "Canlı Kanal"
 
-    def indirici_ve_takip_yoneticisi(self, orijinal_url):
+    def indirici_ve_takip_yoneticisi(self, stream_url):
         if not self.calisiyor_mu: return 
 
-        kanal_ismi = self.url_den_kanal_ismine(orijinal_url)
-        self.log_yaz(f"🔍 {kanal_ismi} için akış aranıyor...")
-        
-        stream_url = self.m3u8_linkini_bul(orijinal_url)
-
-        if stream_url == orijinal_url and "youtube" not in orijinal_url.lower() and ".m3u8" not in orijinal_url.lower():
-            self.log_yaz(f"⚠️ {kanal_ismi} akışı gizlenmiş, indirme başlatılamadı.")
-            return
-
-        self.log_yaz(f"✅ {kanal_ismi} yayınına başarıyla kilitlenildi. Kayıt başlıyor...")
+        kanal_ismi = self.url_den_kanal_ismine(stream_url)
+        self.log_yaz(f"✅ {kanal_ismi} yayınına doğrudan kilitlenildi. Segmentasyon başlıyor...")
 
         while self.calisiyor_mu:
             try:
-                temiz_url = stream_url.split('?')[0]
-                oturum_id = f"oturum_{datetime.now().strftime('%H%M%S')}_{str(hash(orijinal_url))[-4:]}"
-                self.aktif_oturumlar[oturum_id] = {"isim": kanal_ismi, "url": orijinal_url}
+                # 1. ÇÖZÜM: Dosya çakışmasını önlemek için isme 'Kanal Adını' ekledik
+                guvenli_isim = "".join([c if c.isalnum() else "_" for c in kanal_ismi])
+                oturum_id = f"{guvenli_isim}_{datetime.now().strftime('%H%M%S')}"
+                
+                self.aktif_oturumlar[oturum_id] = {"isim": kanal_ismi, "url": stream_url}
 
-                # -user_agent ekleyerek FFmpeg'i normal bir tarayıcı gibi gösteriyoruz
+                hedef_host = stream_url.split('/')[2] if '//' in stream_url else stream_url
+                
                 ffmpeg_cmd = [
-                    FFMPEG_PATH, 
-                    '-user_agent', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-                    '-i', stream_url, 
-                    '-vn', '-c:a', 'libmp3lame', '-b:a', '64k',
+                    FFMPEG_PATH, '-y',
+                    # 2. ÇÖZÜM: 15 Saniye veri gelmezse sessizce bekleme, zorla kopart ve hataya düş!
+                    '-rw_timeout', '15000000', 
+                    '-live_start_index', '-1', 
+                    '-headers', f'Referer: https://{hedef_host}/\r\nUser-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n',
+                    '-i', stream_url,
+                    '-c', 'copy', 
                     '-f', 'segment', '-segment_time', '300', '-reset_timestamps', '1',
-                    f'{KAYITLAR_DIR}/{oturum_id}_parca_%03d.mp3'
+                    f'{KAYITLAR_DIR}/{oturum_id}_parca_%03d.ts'
                 ]
                 
+                # Standart süreç devam ediyor...
                 process = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 
                 while process.poll() is None:
@@ -465,40 +526,24 @@ class MatriksUygulamasi(ctk.CTk):
                         break
                     time.sleep(1)
 
-                # --- VOD (GEÇMİŞ VİDEO) BİTİŞ KONTROLÜ ---
-                # Eğer FFmpeg işlemi başarıyla (hata kodu 0 ile) tamamlanmışsa, 
-                # bu sonsuz bir canlı yayın değil, standart bir videodur. 
-                # Sürekli baştan indirmemek için döngüyü kırıyoruz.
-                # --- HATA VE BİTİŞ KONTROLÜ ---
-                if process.returncode == 0:
-                    self.log_yaz(f"✅ {kanal_ismi} (Geçmiş Video/VOD) tamamen işlendi.")
-                    break
-                elif process.returncode != 0 and process.returncode is not None:
-                    # Eğer FFmpeg anında çökerse (Örn: YouTube engeli), sistemi sonsuz döngüden kurtar
-                    self.log_yaz(f"❌ {kanal_ismi} kaydı başarısız oldu (Hata Kodu: {process.returncode}). Bağlantı reddedildi.")
-                    break
+                if process.returncode != 0 and process.returncode is not None:
+                    self.log_yaz(f"🔄 {kanal_ismi} akışı koptu, yeniden bağlanılıyor...")
+                    time.sleep(3)
 
-                if not temiz_url.lower().endswith('.m3u8') and "youtube" not in orijinal_url.lower():
-                    break
             except Exception as e:
                 self.log_yaz(f"❌ Beklenmeyen Hata: {e}")
                 time.sleep(5)
 
-    def klip_al(self, video_url, mutlak_baslangic_sn, kanal_ismi):
+    def klip_al(self, kaynak_dosya_yolu, yerel_baslangic_sn, kanal_ismi):
         with klip_kilit:
-            # Kutudan kullanıcının girdiği süreyi al
             try:
                 secilen_sure = int(self.entry_sure.get().strip())
             except ValueError:
-                secilen_sure = 30 # Yanlışlıkla harf girilirse varsayılan 30 sn kullan
+                secilen_sure = 30
                 self.log_yaz("⚠️ Geçersiz süre girildi, güvenlik için 30 saniye kullanılıyor.")
                 
             yari_sure = secilen_sure // 2
-            
-            baslangic_sn = max(0, int(mutlak_baslangic_sn) - yari_sure)
-            bitis_sn = int(mutlak_baslangic_sn) + yari_sure
-            
-            # ... (fonksiyonun geri kalanı aynı)
+            baslangic_sn = max(0, int(yerel_baslangic_sn) - yari_sure)
             
             guvenli_kanal = kanal_ismi.replace(" ", "_")
             for c in ["/", "\\", ":", "*", "?", '"', "<", ">", "|"]:
@@ -507,32 +552,37 @@ class MatriksUygulamasi(ctk.CTk):
             zaman_etiketi = datetime.now().strftime("%d-%m-%Y_%H-%M-%S")
             dosya_adi = f"{guvenli_kanal}_{zaman_etiketi}.mp4"
             cikti_yolu = os.path.join(KLIPLER_DIR, dosya_adi)
-            temiz_url = video_url.split('&')[0]
             
             self.log_yaz("—" * 30)
-            self.log_yaz(f"🎬 Hedef klip kesiliyor ({baslangic_sn}. - {bitis_sn}. sn)...")
+            self.log_yaz(f"🎬 Hedef klip YEREL VİDEODAN kesiliyor (İnternet harcanmıyor)...")
             
-            yt_dlp_cmd = [
-                'yt-dlp', '--quiet', '--no-warnings', '--ffmpeg-location', FFMPEG_PATH, 
-                '--download-sections', f'*{baslangic_sn}-{bitis_sn}',
-                '-f', 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/mp4',
-                '--force-keyframes-at-cuts', '-o', cikti_yolu, temiz_url
+            # YEREL DOSYADAN KLİP KESME
+            ffmpeg_cmd = [
+                FFMPEG_PATH, '-y',
+                '-ss', str(baslangic_sn),
+                '-i', kaynak_dosya_yolu,
+                '-t', str(secilen_sure),
+                '-c', 'copy',
+                cikti_yolu
             ]
+            
             try:
-                sonuc = subprocess.run(yt_dlp_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                sonuc = subprocess.run(ffmpeg_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 if sonuc.returncode == 0:
-                    self.log_yaz(f"⭐ Klip Arşive Eklendi: {dosya_adi}")
+                    self.log_yaz(f"⭐ Klip Anında Arşive Eklendi: {dosya_adi}")
                     self.after(0, self.klipleri_listele)
+                else:
+                    self.log_yaz("❌ Yerel klip kesme başarısız oldu.")
             except Exception as e:
                 self.log_yaz(f"❌ Klip Hatası: {e}")
             self.log_yaz("—" * 30)
 
     def gozlemci_motor(self):
         islenen_dosyalar = set()
-        self.log_yaz("👀 Gözlemci Zeka Motoru devrede. Parçalar taranıyor...")
+        self.log_yaz("👀 Gözlemci Zeka Motoru devrede. .ts (Video) parçaları taranıyor...")
         
         while self.calisiyor_mu:
-            mevcut_dosyalar = [f for f in os.listdir(KAYITLAR_DIR) if f.endswith('.mp3')]
+            mevcut_dosyalar = [f for f in os.listdir(KAYITLAR_DIR) if f.endswith('.ts')]
             mevcut_dosyalar.sort()
             su_an = time.time()
             
@@ -541,7 +591,6 @@ class MatriksUygulamasi(ctk.CTk):
                 tam_yol = os.path.join(KAYITLAR_DIR, dosya_adi)
                 
                 if tam_yol not in islenen_dosyalar:
-                    # Dosya 1KB'dan büyükse VE son 5 saniyedir içine yeni veri yazılmamışsa (FFmpeg bitirmişse)
                     if os.path.getsize(tam_yol) > 1000 and (su_an - os.path.getmtime(tam_yol) > 5):
                         islenen_dosyalar.add(tam_yol) 
                         self.log_yaz(f"🧠 Analiz ediliyor -> {dosya_adi}")
@@ -549,14 +598,7 @@ class MatriksUygulamasi(ctk.CTk):
                         try:
                             oturum_id = dosya_adi.split('_parca_')[0]
                             oturum_bilgisi = self.aktif_oturumlar.get(oturum_id)
-                            
-                            if oturum_bilgisi:
-                                kanal_ismi = oturum_bilgisi["isim"]
-                                orijinal_url = oturum_bilgisi["url"]
-                            else:
-                                kanal_ismi = "Bilinmeyen"
-                                hedef_linkler = self.linkleri_oku()
-                                orijinal_url = hedef_linkler[0] if hedef_linkler else ""
+                            kanal_ismi = oturum_bilgisi["isim"] if oturum_bilgisi else "Bilinmeyen"
 
                             segments, info = self.model.transcribe(tam_yol, beam_size=5, language="tr")
                             bulundu_mu = False
@@ -568,13 +610,11 @@ class MatriksUygulamasi(ctk.CTk):
                                 for kelime in self.hedef_kelimeler:
                                     if kelime in metin:
                                         bulundu_mu = True
-                                        parca_indeksi = int(dosya_adi.split('_')[-1].split('.')[0])
-                                        orijinal_videodaki_saniye = (parca_indeksi * 300) + segment.start
                                         self.log_yaz(f"🚨 HEDEF {kanal_ismi.upper()} KANALINDA YAKALANDI: '{kelime.upper()}'")
                                         self.log_yaz(f"📝 İçerik: {segment.text.strip()}")
                                         
-                                        if orijinal_url:
-                                            self.klip_al(orijinal_url, orijinal_videodaki_saniye, kanal_ismi)
+                                        yerel_saniye = segment.start
+                                        self.klip_al(tam_yol, yerel_saniye, kanal_ismi)
                                         break 
                                         
                             if not bulundu_mu:
@@ -589,7 +629,6 @@ class MatriksUygulamasi(ctk.CTk):
             time.sleep(2)
 
     def sistemi_baslat(self):
-        # Arayüzden girilen hedef kelimeleri al ve temizle
         ham_kelimeler = self.entry_kelimeler.get().split(",")
         self.hedef_kelimeler = [k.strip().lower() for k in ham_kelimeler if k.strip()]
         
@@ -613,7 +652,7 @@ class MatriksUygulamasi(ctk.CTk):
         self.log_yaz("—"*40)
 
         for f in os.listdir(KAYITLAR_DIR):
-            if f.endswith('.mp3'): 
+            if f.endswith('.ts') or f.endswith('.mp3'): 
                 try: os.remove(os.path.join(KAYITLAR_DIR, f))
                 except: pass
 
@@ -624,7 +663,6 @@ class MatriksUygulamasi(ctk.CTk):
         self.model = WhisperModel("small", device="cpu", compute_type="int8")
         self.log_yaz("✨ Yapay zeka motoru kullanıma hazır!")
 
-        # Dosyadan okumak yerine, o an arayüzde işaretli olan tüm kanalları (özel + varsayılan) al
         hedef_linkler = []
         for metin, var in getattr(self, 'checkbox_vars', {}).items():
             if var.get():
@@ -637,14 +675,13 @@ class MatriksUygulamasi(ctk.CTk):
 
         self.log_yaz(f"📂 Toplam {len(hedef_linkler)} kanal takibe alınıyor.")
         
-        # ... (Fonksiyonun geri kalan kısmı aynı kalacak) ...
         for ham_link in hedef_linkler:
             ham_link = ham_link.strip()
             if not self.calisiyor_mu: break
             t_indirici = threading.Thread(target=self.indirici_ve_takip_yoneticisi, args=(ham_link,), daemon=True)
             t_indirici.start()
 
-        if self.calisiyor_mu:
+        if self.calisuri_mu if hasattr(self, 'calisuri_mu') else self.calisiyor_mu:
             self.log_yaz("✨ Tüm kanallar devrede! Canlı takip ve analiz başlatıldı.\n" + "—"*40)
             t_gozlemci = threading.Thread(target=self.gozlemci_motor, daemon=True)
             t_gozlemci.start()

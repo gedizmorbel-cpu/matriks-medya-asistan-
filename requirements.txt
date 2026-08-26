@@ -1,4 +1,6 @@
-customtkinter==5.2.2
-faster-whisper==1.0.3
-yt-dlp==2024.3.10
-selenium==4.18.1
+
+customtkinter>=5.2.0
+requests>=2.31.0
+playwright>=1.42.0
+nest-asyncio>=1.6.0
+faster-whisper>=1.0.0
